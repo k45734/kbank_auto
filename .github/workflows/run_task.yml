@@ -32,5 +32,9 @@ jobs:
           # @ 문자가 포함된 환경변수 이름 설정
           USER_PW_k45734@gmail.com: ${{ secrets.USER_PW_K45734 }}
         run: |
-          # 파일이 있는 위치에서 직접 실행
-          python tasks.py --event_code "20260203_01" --user_id "k45734@gmail.com"
+          # 1. 현재 어떤 위치에 있는지 출력 (디버깅용)
+          pwd
+          # 2. 현재 폴더의 파일 목록 출력 (디버깅용)
+          ls -al
+          # 3. 경로를 명시하여 실행 (./ 추가)
+          python ./tasks.py --event_code "20260203_01" --user_id "k45734@gmail.com"
