@@ -19,7 +19,8 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          pip install playwright python-dotenv python-telegram-bot==13.15 requests
+          # 기존 설치 방식이 아닌, 최신 python-telegram-bot을 설치합니다.
+          pip install playwright python-dotenv python-telegram-bot requests
           playwright install webkit --with-deps
 
       - name: Debug - List Files
