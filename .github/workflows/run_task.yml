@@ -2,11 +2,11 @@ name: K-Bank Auto Collector
 
 on:
   schedule:
-    - cron: '0 16 * * *' # 매일 한국 시간 오전 1시 (UTC 16:00)
-  workflow_dispatch: # 수동으로 "Run workflow" 버튼을 눌러 실행할 수 있게 함
+    - cron: '0 16 * * *' # 매일 한국 시간 오전 1시
+  workflow_dispatch: # 수동 실행 버튼
 
 jobs:
-  build:
+  run-task:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -22,12 +22,15 @@ jobs:
           pip install playwright python-dotenv python-telegram-bot==13.15 requests
           playwright install webkit --with-deps
 
+      - name: Debug - List Files
+        run: ls -R # 파일이 어디 있는지 로그로 확인
+
       - name: Run Task
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # 코드 내부에서 'USER_PW_k45734@gmail.com'이라는 이름을 찾으므로 아래처럼 연결합니다.
+          # @ 문자가 포함된 환경변수 이름 설정
           USER_PW_k45734@gmail.com: ${{ secrets.USER_PW_K45734 }}
         run: |
-          # --event_code 뒤에는 실제 이벤트 코드를, --user_id 뒤에는 본인 이메일을 적으세요.
+          # 파일이 있는 위치에서 직접 실행
           python tasks.py --event_code "20260203_01" --user_id "k45734@gmail.com"
