@@ -1,13 +1,11 @@
 import argparse
-import base64
-import hashlib
 import json
 import os
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote, urlparse
 
 import requests
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dotenv import load_dotenv
 from playwright.sync_api import (
     Playwright,
@@ -15,12 +13,25 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
-from cookie_storage import save_storage_state
+from cookie_storage import (
+    decrypt_storage_state_to_file,
+    encrypt_storage_state_b64,
+    save_storage_state,
+)
 
 load_dotenv(".env")
 
-SESSION_API_BASE_URL = os.environ.get("SESSION_API_BASE_URL", "").strip().rstrip("/")
-SESSION_API_PASSWORD = os.environ.get("SESSION_API_PASSWORD", "").strip()
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = (
+    os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    or os.environ.get("SUPABASE_KEY")
+    or os.environ.get("SUPABASE_ANON_KEY")
+    or ""
+).strip()
+SUPABASE_SESSION_TABLE = (
+    os.environ.get("SUPABASE_SESSION_TABLE", "session_states").strip()
+    or "session_states"
+)
 STORAGE_STATE_KEY = os.environ.get("STORAGE_STATE_KEY", "").strip()
 
 
@@ -185,85 +196,74 @@ def resolve_user_password(user_id: str) -> str:
     return ""
 
 
-def _derive_aes_key(key_str: str) -> bytes:
-    try:
-        raw = base64.b64decode(key_str, validate=True)
-        if len(raw) == 32:
-            return raw
-    except Exception:
-        pass
-    return hashlib.sha256(key_str.encode("utf-8")).digest()
+def _supabase_headers(prefer: str | None = None) -> dict[str, str]:
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
 
 
-def encrypt_storage_state_b64(state_path: str, key_str: str) -> str:
-    key = _derive_aes_key(key_str)
-    nonce = os.urandom(12)
-    with open(state_path, "rb") as f:
-        plaintext = f.read()
-    ciphertext = AESGCM(key).encrypt(nonce, plaintext, None)
-    return base64.b64encode(nonce + ciphertext).decode("ascii")
-
-
-def decrypt_storage_state_to_file(payload_b64: str, state_path: str, key_str: str) -> None:
-    key = _derive_aes_key(key_str)
-    raw = base64.b64decode("".join(payload_b64.split()), validate=True)
-    nonce, ciphertext = raw[:12], raw[12:]
-    plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
-    json.loads(plaintext.decode("utf-8"))
-    with open(state_path, "wb") as f:
-        f.write(plaintext)
-
-
-def session_api_url(api_key: str, suffix: str = "") -> str:
-    base = f"{SESSION_API_BASE_URL}/sub4/api/session/{quote(api_key, safe='')}"
-    return f"{base}/{suffix.lstrip('/')}" if suffix else base
+def _supabase_table_url() -> str:
+    table = quote(SUPABASE_SESSION_TABLE, safe="")
+    return f"{SUPABASE_URL}/rest/v1/{table}"
 
 
 def fetch_remote_session_state(user_id: str, state_path: str) -> bool:
-    if not (SESSION_API_BASE_URL and SESSION_API_PASSWORD and STORAGE_STATE_KEY):
+    if not (SUPABASE_URL and SUPABASE_KEY and STORAGE_STATE_KEY):
         print(
-            "[세션API] 설정 누락 "
-            f"(base_url={bool(SESSION_API_BASE_URL)}, "
-            f"password={bool(SESSION_API_PASSWORD)}, "
-            f"key={bool(STORAGE_STATE_KEY)})"
+            "[세션저장소] Supabase 설정 누락 "
+            f"(url={bool(SUPABASE_URL)}, key={bool(SUPABASE_KEY)}, "
+            f"state_key={bool(STORAGE_STATE_KEY)})"
         )
         return False
 
     api_key = resolve_session_api_user_id(user_id)
     try:
-        res = requests.post(
-            session_api_url(api_key, "fetch"),
-            json={"password": SESSION_API_PASSWORD},
-            headers={"Content-Type": "application/json"},
+        res = requests.get(
+            _supabase_table_url(),
+            params={
+                "api_key": f"eq.{api_key}",
+                "select": "payload_b64,updated_at",
+                "limit": "1",
+            },
+            headers=_supabase_headers(),
             timeout=(5, 20),
         )
-        if res.status_code == 404:
-            print(f"[세션API] 저장된 세션이 없습니다 (api_key={api_key}).")
-            return False
         if res.status_code != 200:
             print(
-                f"[세션API] 조회 실패 (api_key={api_key}): "
+                f"[세션저장소] 조회 실패 (api_key={api_key}): "
                 f"HTTP {res.status_code} {res.text[:200]}"
             )
             return False
-        data = res.json()
-        payload_b64 = data.get("payload_b64")
-        if not payload_b64:
-            print(f"[세션API] payload_b64 누락 (api_key={api_key})")
+
+        rows = res.json()
+        if not isinstance(rows, list) or not rows:
+            print(f"[세션저장소] 저장된 세션이 없습니다 (api_key={api_key}).")
             return False
+
+        row = rows[0]
+        payload_b64 = row.get("payload_b64")
+        if not payload_b64:
+            print(f"[세션저장소] payload_b64 누락 (api_key={api_key})")
+            return False
+
         decrypt_storage_state_to_file(payload_b64, state_path, STORAGE_STATE_KEY)
         print(
-            f"[세션API] 세션 복원 완료 (user_id={user_id}, api_key={api_key}, "
-            f"updated_at={data.get('updated_at')})"
+            f"[세션저장소] 세션 복원 완료 (user_id={user_id}, api_key={api_key}, "
+            f"updated_at={row.get('updated_at')})"
         )
         return True
     except Exception as e:
-        print(f"[세션API] 세션 조회/복원 실패 (api_key={api_key}): {e}")
+        print(f"[세션저장소] 세션 조회/복원 실패 (api_key={api_key}): {e}")
         return False
 
 
 def upload_remote_session_state(user_id: str, state_path: str) -> bool:
-    if not (SESSION_API_BASE_URL and SESSION_API_PASSWORD and STORAGE_STATE_KEY):
+    if not (SUPABASE_URL and SUPABASE_KEY and STORAGE_STATE_KEY):
         return False
     if not os.path.exists(state_path):
         return False
@@ -271,26 +271,29 @@ def upload_remote_session_state(user_id: str, state_path: str) -> bool:
     api_key = resolve_session_api_user_id(user_id)
     try:
         payload_b64 = encrypt_storage_state_b64(state_path, STORAGE_STATE_KEY)
-        res = requests.put(
-            session_api_url(api_key),
-            json={"password": SESSION_API_PASSWORD, "payload_b64": payload_b64},
-            headers={"Content-Type": "application/json"},
+        body = {
+            "api_key": api_key,
+            "payload_b64": payload_b64,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        res = requests.post(
+            _supabase_table_url(),
+            params={"on_conflict": "api_key"},
+            headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
+            json=body,
             timeout=(5, 20),
         )
-        if res.status_code not in (200, 201):
+        if res.status_code not in (200, 201, 204):
             print(
-                f"[세션API] 업로드 실패 (api_key={api_key}): "
+                f"[세션저장소] 업로드 실패 (api_key={api_key}): "
                 f"HTTP {res.status_code} {res.text[:200]}"
             )
             return False
-        info = res.json()
-        print(
-            f"[세션API] 세션 업로드 완료 (user_id={user_id}, api_key={api_key}, "
-            f"status={info.get('status')})"
-        )
+
+        print(f"[세션저장소] 세션 업로드 완료 (user_id={user_id}, api_key={api_key})")
         return True
     except Exception as e:
-        print(f"[세션API] 세션 업로드 실패 (api_key={api_key}): {e}")
+        print(f"[세션저장소] 세션 업로드 실패 (api_key={api_key}): {e}")
         return False
 
 
@@ -300,9 +303,9 @@ def cleanup_local_state_file(state_path: str) -> None:
     if state_path and os.path.exists(state_path):
         try:
             os.remove(state_path)
-            print(f"[세션API] 임시 세션 파일 삭제 완료: {state_path}")
+            print(f"[세션저장소] 임시 세션 파일 삭제 완료: {state_path}")
         except OSError as e:
-            print(f"[세션API] 임시 세션 파일 삭제 실패: {e}")
+            print(f"[세션저장소] 임시 세션 파일 삭제 실패: {e}")
 
 
 def send_telegram_photo(image_path: str, caption: str = "") -> None:
