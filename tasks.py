@@ -1,5 +1,4 @@
 import argparse
-import asyncio
 import base64
 import hashlib
 import json
@@ -21,7 +20,7 @@ from cookie_storage import save_storage_state
 load_dotenv(".env")
 
 SESSION_API_BASE_URL = os.environ.get("SESSION_API_BASE_URL", "").strip().rstrip("/")
-SESSION_API_PASSWORD = os.environ.get("SESSION_API_PASSWORD", "")
+SESSION_API_PASSWORD = os.environ.get("SESSION_API_PASSWORD", "").strip()
 STORAGE_STATE_KEY = os.environ.get("STORAGE_STATE_KEY", "").strip()
 
 
@@ -150,6 +149,42 @@ def wait_for_completion(
     return False, last_text
 
 
+def resolve_session_api_user_id(user_id: str) -> str:
+    explicit = (
+        os.environ.get("SESSION_USER_ID")
+        or os.environ.get("SESSION_API_USER_ID")
+        or ""
+    ).strip()
+    if explicit:
+        return explicit
+
+    key_map = os.environ.get("SESSION_KEY_MAP", "")
+    for pair in key_map.split(","):
+        if "=" in pair:
+            src, dst = pair.split("=", 1)
+            if src.strip() == user_id.strip() and dst.strip():
+                return dst.strip()
+
+    clean = user_id.strip()
+    return clean.split("@", 1)[0] if "@" in clean else clean
+
+
+def resolve_user_password(user_id: str) -> str:
+    clean_id = (user_id or "").strip()
+    local_part = clean_id.split("@", 1)[0] if "@" in clean_id else clean_id
+    candidates = [
+        f"USER_PW_{clean_id}",
+        f"USER_PW_{local_part}",
+        f"USER_PW_{local_part.upper()}",
+        "USER_PW",
+    ]
+    for env_key in candidates:
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def _derive_aes_key(key_str: str) -> bytes:
     try:
         raw = base64.b64decode(key_str, validate=True)
@@ -179,33 +214,51 @@ def decrypt_storage_state_to_file(payload_b64: str, state_path: str, key_str: st
         f.write(plaintext)
 
 
-def session_api_url(user_id: str, suffix: str = "") -> str:
-    base = f"{SESSION_API_BASE_URL}/sub4/api/session/{quote(user_id, safe='')}"
+def session_api_url(api_key: str, suffix: str = "") -> str:
+    base = f"{SESSION_API_BASE_URL}/sub4/api/session/{quote(api_key, safe='')}"
     return f"{base}/{suffix.lstrip('/')}" if suffix else base
 
 
 def fetch_remote_session_state(user_id: str, state_path: str) -> bool:
     if not (SESSION_API_BASE_URL and SESSION_API_PASSWORD and STORAGE_STATE_KEY):
+        print(
+            "[세션API] 설정 누락 "
+            f"(base_url={bool(SESSION_API_BASE_URL)}, "
+            f"password={bool(SESSION_API_PASSWORD)}, "
+            f"key={bool(STORAGE_STATE_KEY)})"
+        )
         return False
+
+    api_key = resolve_session_api_user_id(user_id)
     try:
         res = requests.post(
-            session_api_url(user_id, "fetch"),
+            session_api_url(api_key, "fetch"),
             json={"password": SESSION_API_PASSWORD},
-            timeout=20,
+            headers={"Content-Type": "application/json"},
+            timeout=(5, 20),
         )
         if res.status_code == 404:
-            print("[세션API] 저장된 세션이 없습니다 (최초 등록 대기).")
+            print(f"[세션API] 저장된 세션이 없습니다 (api_key={api_key}).")
             return False
-        res.raise_for_status()
+        if res.status_code != 200:
+            print(
+                f"[세션API] 조회 실패 (api_key={api_key}): "
+                f"HTTP {res.status_code} {res.text[:200]}"
+            )
+            return False
         data = res.json()
         payload_b64 = data.get("payload_b64")
         if not payload_b64:
+            print(f"[세션API] payload_b64 누락 (api_key={api_key})")
             return False
         decrypt_storage_state_to_file(payload_b64, state_path, STORAGE_STATE_KEY)
-        print(f"[세션API] 세션 복원 완료 ({user_id}, updated_at={data.get('updated_at')})")
+        print(
+            f"[세션API] 세션 복원 완료 (user_id={user_id}, api_key={api_key}, "
+            f"updated_at={data.get('updated_at')})"
+        )
         return True
     except Exception as e:
-        print(f"[세션API] 세션 조회/복원 실패: {e}")
+        print(f"[세션API] 세션 조회/복원 실패 (api_key={api_key}): {e}")
         return False
 
 
@@ -214,19 +267,30 @@ def upload_remote_session_state(user_id: str, state_path: str) -> bool:
         return False
     if not os.path.exists(state_path):
         return False
+
+    api_key = resolve_session_api_user_id(user_id)
     try:
         payload_b64 = encrypt_storage_state_b64(state_path, STORAGE_STATE_KEY)
         res = requests.put(
-            session_api_url(user_id),
+            session_api_url(api_key),
             json={"password": SESSION_API_PASSWORD, "payload_b64": payload_b64},
-            timeout=20,
+            headers={"Content-Type": "application/json"},
+            timeout=(5, 20),
         )
-        res.raise_for_status()
+        if res.status_code not in (200, 201):
+            print(
+                f"[세션API] 업로드 실패 (api_key={api_key}): "
+                f"HTTP {res.status_code} {res.text[:200]}"
+            )
+            return False
         info = res.json()
-        print(f"[세션API] 세션 업로드 완료 ({user_id}, status={info.get('status')})")
+        print(
+            f"[세션API] 세션 업로드 완료 (user_id={user_id}, api_key={api_key}, "
+            f"status={info.get('status')})"
+        )
         return True
     except Exception as e:
-        print(f"[세션API] 세션 업로드 실패: {e}")
+        print(f"[세션API] 세션 업로드 실패 (api_key={api_key}): {e}")
         return False
 
 
@@ -249,36 +313,16 @@ def send_telegram_photo(image_path: str, caption: str = "") -> None:
         return
 
     safe_caption = caption[:1024]
-
-    try:
-        from telegram import Bot
-
-        async def _send_v20() -> None:
-            bot = Bot(token=token)
-            async with bot:
-                with open(image_path, "rb") as photo:
-                    await bot.send_photo(
-                        chat_id=chat_id,
-                        photo=photo,
-                        caption=safe_caption,
-                    )
-
-        asyncio.run(_send_v20())
-        print("[알림] 텔레그램 캡처 전송 완료 (python-telegram-bot)")
-        return
-    except Exception as e:
-        print(f"[알림] python-telegram-bot 전송 실패, HTTP 폴백 시도: {e}")
-
     api_url = f"https://api.telegram.org/bot{token}/sendPhoto"
     with open(image_path, "rb") as photo:
         response = requests.post(
             api_url,
             data={"chat_id": chat_id, "caption": safe_caption},
             files={"photo": photo},
-            timeout=20,
+            timeout=(5, 20),
         )
     response.raise_for_status()
-    print("[알림] 텔레그램 캡처 전송 완료 (HTTP 폴백)")
+    print("[알림] 텔레그램 캡처 전송 완료")
 
 
 def capture_and_send_login_screenshot(page, user_id: str, tag: str) -> None:
@@ -503,12 +547,13 @@ def run(
         print("처리 가능한 이벤트 URL이 없습니다.")
         return
 
+    api_key = resolve_session_api_user_id(user_id)
     state_path = f"{user_id}.json"
     fetched_remote = fetch_remote_session_state(user_id, state_path)
     file_path = state_path if os.path.exists(state_path) else None
     print(
         f"[진단] storage_state 파일 사용 여부: {bool(file_path)} "
-        f"({state_path}, remote_fetched={fetched_remote})"
+        f"({state_path}, api_key={api_key}, remote_fetched={fetched_remote})"
     )
 
     headless = os.environ.get("HEADLESS", "false").lower() in ("1", "true", "yes")
@@ -612,7 +657,7 @@ def run(
             browser.close()
         if session_dirty:
             upload_remote_session_state(user_id, state_path)
-        cleanup_local_state_file(state_path)[cite: 1]
+        cleanup_local_state_file(state_path)
 
 
 if __name__ == "__main__":
@@ -626,9 +671,7 @@ if __name__ == "__main__":
     if not cli_event_code or not cli_user_id:
         raise ValueError("event_code와 user_id가 필요합니다.")
 
-    cli_user_pw = os.environ.get("USER_PW") or os.environ.get(
-        f"USER_PW_{cli_user_id}"
-    )
+    cli_user_pw = resolve_user_password(cli_user_id)
 
     with sync_playwright() as playwright:
         run(playwright, cli_event_code, cli_user_id, cli_user_pw)

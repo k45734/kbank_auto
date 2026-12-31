@@ -45,6 +45,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SESSION_API_BASE_URL: ${{ secrets.SESSION_API_BASE_URL }}
           SESSION_API_PASSWORD: ${{ secrets.SESSION_API_PASSWORD }}
+          SESSION_USER_ID : ${{ secrets.SESSION_USER_ID }}
           STORAGE_STATE_KEY: ${{ secrets.STORAGE_STATE_KEY }}
           EVENT_CODE: "20261222_01"
           MAX_URLS_PER_RUN: "400"
