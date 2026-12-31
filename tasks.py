@@ -250,8 +250,21 @@ def run(playwright: Playwright) -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--event_code", default=os.environ.get("EVENT_CODE"))
+    parser.add_argument("--user_id", default=os.environ.get("USER_ID"))
+    args = parser.parse_args()
+
+    user_id = args.user_id
+    event_code = args.event_code
+    user_pw = (
+        os.environ.get(f"USER_PW_{user_id}")
+        if user_id
+        else None
+    ) or os.environ.get("USER_PW")
+
+    if not event_code:
+        raise ValueError("event_code가 필요합니다 (--event_code 또는 EVENT_CODE).")
+
     with sync_playwright() as playwright:
-        user_id = os.environ.get('USER_ID')
-        user_pw = os.environ.get('USER_PW')
-        event_code = os.environ.get('EVENT_CODE')
         run(playwright)
