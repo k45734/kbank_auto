@@ -47,6 +47,7 @@ jobs:
           MAX_URLS_PER_RUN: "400"
           HEADLESS: "false"
           # @ 문자가 포함된 환경변수 이름 설정
+          USER_PW: ${{ secrets.USER_PW_K45734 }}
           USER_PW_k45734@gmail.com: ${{ secrets.USER_PW_K45734 }}
         run: |
           pwd
