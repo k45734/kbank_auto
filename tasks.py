@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import os
 import time
@@ -142,6 +143,69 @@ def wait_for_completion(
     return False, last_text
 
 
+def send_telegram_photo(image_path: str, caption: str = "") -> None:
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("[알림] TELEGRAM_TOKEN 또는 TELEGRAM_CHAT_ID가 없어 전송을 건너뜁니다.")
+        return
+
+    safe_caption = caption[:1024]
+
+    try:
+        from telegram import Bot
+
+        async def _send_v20() -> None:
+            bot = Bot(token=token)
+            async with bot:
+                with open(image_path, "rb") as photo:
+                    await bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo,
+                        caption=safe_caption,
+                    )
+
+        asyncio.run(_send_v20())
+        print("[알림] 텔레그램 캡처 전송 완료 (python-telegram-bot)")
+        return
+    except Exception as e:
+        print(f"[알림] python-telegram-bot 전송 실패, HTTP 폴백 시도: {e}")
+
+    api_url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    with open(image_path, "rb") as photo:
+        response = requests.post(
+            api_url,
+            data={"chat_id": chat_id, "caption": safe_caption},
+            files={"photo": photo},
+            timeout=20,
+        )
+    response.raise_for_status()
+    print("[알림] 텔레그램 캡처 전송 완료 (HTTP 폴백)")
+
+
+def capture_and_send_login_screenshot(page, user_id: str, tag: str) -> None:
+    shot_path = f"kakao_login_{tag}.png"
+    delay_sec = float(os.environ.get("TELEGRAM_SHOT_DELAY_SEC", "2"))
+    try:
+        if delay_sec > 0:
+            time.sleep(delay_sec)
+        page.screenshot(path=shot_path, full_page=True)
+        caption = (
+            f"[K-Bank] 카카오 로그인 화면 ({tag})\n"
+            f"user: {user_id}\n"
+            f"url: {page.url[:300]}"
+        )
+        send_telegram_photo(shot_path, caption=caption)
+    except Exception as e:
+        print(f"[알림] 로그인 화면 캡처/전송 실패 ({tag}): {e}")
+    finally:
+        if os.path.exists(shot_path):
+            try:
+                os.remove(shot_path)
+            except OSError:
+                pass
+
+
 def get_event_info(event_code):
     url = "https://papercollector.saveto.duckdns.org/v1/api/event_info"
     data = {"event_code": event_code}
@@ -262,6 +326,7 @@ def diagnose_and_attempt_kakao_login(page, user_id, user_pw):
     else:
         print("[진단] 비밀번호가 비어 있어 입력을 건너뜁니다.")
 
+    submitted = False
     if id_filled and pw_filled:
         submit_selectors = [
             "button.btn_g.highlight.submit",
@@ -273,10 +338,14 @@ def diagnose_and_attempt_kakao_login(page, user_id, user_pw):
             try:
                 if btn.count() > 0 and btn.first.is_visible(timeout=1000):
                     btn.first.click(timeout=3000)
+                    submitted = True
                     print(f"[진단] 로그인 버튼 클릭 시도 (selector={sel})")
                     break
             except Exception as e:
                 print(f"[진단] 로그인 버튼 클릭 실패 (selector={sel}): {e}")
+
+    if submitted:
+        capture_and_send_login_screenshot(page, user_id, "after_click")
 
     sleep_sec = int(os.environ.get("LOGIN_WAIT_SEC", "40"))
     print(f"[진단] 로그인 완료/캡차 대기 {sleep_sec}초 시작")
@@ -289,6 +358,7 @@ def diagnose_and_attempt_kakao_login(page, user_id, user_pw):
     print(f"[진단] 대기 후 URL: {page.url} | snippet={body_snippet}")
 
     if is_kakao_login_page(page.url):
+        capture_and_send_login_screenshot(page, user_id, "after_wait")
         raise LoginIncompleteError(
             "카카오 로그인 화면에서 벗어나지 못했습니다 (캡차/2차인증/비밀번호 확인 필요)."
         )
@@ -451,8 +521,8 @@ if __name__ == "__main__":
     if not cli_event_code or not cli_user_id:
         raise ValueError("event_code와 user_id가 필요합니다.")
 
-    cli_user_pw = os.environ.get(f"USER_PW_{cli_user_id}") or os.environ.get(
-        "USER_PW"
+    cli_user_pw = os.environ.get("USER_PW") or os.environ.get(
+        f"USER_PW_{cli_user_id}"
     )
 
     with sync_playwright() as playwright:
