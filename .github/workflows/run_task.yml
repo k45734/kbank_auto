@@ -38,4 +38,4 @@ jobs:
           # 2. 현재 폴더의 파일 목록 출력 (디버깅용)
           ls -al
           # 3. 경로를 명시하여 실행 (./ 추가)
-          python ./tasks.py --event_code "20260203_01" --user_id "k45734@gmail.com"
+          python ./tasks.py --event_code "20261222_01" --user_id "k45734@gmail.com"
