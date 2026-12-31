@@ -32,6 +32,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           # @ 문자가 포함된 환경변수 이름 설정
           USER_PW_k45734@gmail.com: ${{ secrets.USER_PW_K45734 }}
+          EVENT_CODE: "20261222_01"
         run: |
           # 1. 현재 어떤 위치에 있는지 출력 (디버깅용)
           pwd
