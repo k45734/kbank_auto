@@ -631,4 +631,4 @@ if __name__ == "__main__":
     )
 
     with sync_playwright() as playwright:
-        run(playwright, cli_event_code, cli_user_id, cli_user_pw)[cite: 1]
+        run(playwright, cli_event_code, cli_user_id, cli_user_pw)
