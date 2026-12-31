@@ -482,7 +482,7 @@ def diagnose_and_attempt_kakao_login(page, user_id, user_pw):
             btn = page.locator(sel)
             try:
                 if btn.count() > 0 and btn.first.is_visible(timeout=1000):
-                    btn.first.click(timeout=3000)
+                    btn.first.click(timeout=3000, no_wait_after=True)
                     submitted = True
                     print(f"[진단] 로그인 버튼 클릭 시도 (selector={sel})")
                     break
@@ -507,6 +507,25 @@ def diagnose_and_attempt_kakao_login(page, user_id, user_pw):
         raise LoginIncompleteError(
             "카카오 로그인 화면에서 벗어나지 못했습니다 (캡차/2차인증/비밀번호 확인 필요)."
         )
+
+
+def click_action_link(page, button_name: str, timeout_ms: int = 5000):
+    link = page.get_by_role("link", name=button_name)
+    try:
+        with page.expect_popup(timeout=min(timeout_ms, 4000)) as popup_info:
+            link.click(timeout=timeout_ms, no_wait_after=True)
+        popup = popup_info.value
+        try:
+            popup.wait_for_load_state("domcontentloaded", timeout=15000)
+        except PlaywrightTimeoutError:
+            print("[진단] 팝업 domcontentloaded 타임아웃, 현재 URL로 계속 진행")
+        return popup
+    except PlaywrightTimeoutError:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except PlaywrightTimeoutError:
+            print("[진단] 버튼 클릭 후 domcontentloaded 타임아웃, 현재 URL로 계속 진행")
+        return page
 
 
 def run(
@@ -573,7 +592,7 @@ def run(
         try:
             page.goto(starts_with, wait_until="domcontentloaded", timeout=30000)
             if button_name:
-                page.get_by_role("link", name=button_name).click(timeout=5000)
+                page = click_action_link(page, button_name, timeout_ms=5000)
             try:
                 page.wait_for_load_state("networkidle", timeout=15000)
             except PlaywrightTimeoutError:
@@ -620,7 +639,9 @@ def run(
                     continue
 
                 if button_name:
-                    page.get_by_role("link", name=button_name).click(timeout=2000)
+                    page.get_by_role("link", name=button_name).click(
+                        timeout=2000, no_wait_after=True
+                    )
                     if is_kakao_login_page(page.url):
                         print("버튼 클릭 후 카카오 로그인 화면으로 이동했습니다. 실행을 중단합니다.")
                         break
