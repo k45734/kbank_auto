@@ -29,6 +29,12 @@ def is_kbank_page(url):
     )
 
 
+def is_kakao_login_page(url):
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    return parsed.scheme == "https" and host == "accounts.kakao.com"
+
+
 class LoginIncompleteError(RuntimeError):
     """Only fixed, application-owned messages; never include page data or credentials."""
 
@@ -36,8 +42,6 @@ class LoginIncompleteError(RuntimeError):
 def is_authenticated_kbank_page(page):
     if not is_kbank_page(page.url):
         return False
-    # 공개 진입 화면과 OAuth 오류 화면도 케이뱅크 도메인입니다.
-    # 서버가 렌더링한 이벤트 인증 정보를 확인하고 값 자체는 가져오지 않습니다.
     return (
         page.evaluate(
             """() => {
@@ -51,8 +55,6 @@ def is_authenticated_kbank_page(page):
 
 
 def wait_for_event_result(page, timeout=5):
-    # 이 이벤트는 카카오 인증에서 돌아오면 applyBenefit()을 자동 실행하고
-    # P3에 결과를 표시합니다. 진입 화면의 참여 버튼은 이 화면에 없습니다.
     if (
         not is_kbank_page(page.url)
         or urlparse(page.url).path.rstrip("/") != "/banking/ib20/mnu/WBKMBJ000006"
@@ -205,7 +207,96 @@ def update_event_data(event_code):
     return load_event_data()
 
 
-def run(playwright: Playwright, event_code: str, user_id: str, user_pw: str | None) -> None:
+def fill_first_matching(page, selectors, value, field_label):
+    for selector in selectors:
+        loc = page.locator(selector)
+        try:
+            if loc.count() > 0 and loc.first.is_visible(timeout=1500):
+                loc.first.fill(value, timeout=5000)
+                print(f"[진단] {field_label} 입력 성공 (selector={selector})")
+                return True
+        except Exception as e:
+            print(f"[진단] {field_label} 입력 시도 실패 (selector={selector}): {e}")
+    print(f"[진단] {field_label} 입력란을 찾지 못했습니다. selectors={selectors}")
+    return False
+
+
+def diagnose_and_attempt_kakao_login(page, user_id, user_pw):
+    print(f"[진단] 로그인 진입 URL: {page.url}")
+    print(
+        f"[진단] env 키 확인: USER_PW_{user_id} 존재={bool(os.environ.get(f'USER_PW_{user_id}'))}, "
+        f"USER_PW 존재={bool(os.environ.get('USER_PW'))}, 최종 pw 길이={len(user_pw) if user_pw else 0}"
+    )
+
+    input_meta = page.evaluate(
+        """() => {
+        const inputs = Array.from(document.querySelectorAll('input'));
+        return inputs.map((el, idx) => ({
+            idx,
+            id: el.id || '',
+            name: el.name || '',
+            type: el.type || '',
+            placeholder: el.placeholder || '',
+            visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+        }));
+    }"""
+    )
+    print(f"[진단] 화면 input 목록: {input_meta}")
+
+    id_selectors = [
+        "#loginId--1",
+        "input[name='loginId']",
+        "input[type='email']",
+        "input[type='text']",
+    ]
+    pw_selectors = [
+        "#password--2",
+        "input[name='password']",
+        "input[type='password']",
+    ]
+
+    id_filled = fill_first_matching(page, id_selectors, user_id, "ID")
+    pw_filled = False
+    if user_pw:
+        pw_filled = fill_first_matching(page, pw_selectors, user_pw, "PASSWORD")
+    else:
+        print("[진단] 비밀번호가 비어 있어 입력을 건너뜁니다.")
+
+    if id_filled and pw_filled:
+        submit_selectors = [
+            "button.btn_g.highlight.submit",
+            "button[type='submit']",
+            "button:has-text('로그인')",
+        ]
+        for sel in submit_selectors:
+            btn = page.locator(sel)
+            try:
+                if btn.count() > 0 and btn.first.is_visible(timeout=1000):
+                    btn.first.click(timeout=3000)
+                    print(f"[진단] 로그인 버튼 클릭 시도 (selector={sel})")
+                    break
+            except Exception as e:
+                print(f"[진단] 로그인 버튼 클릭 실패 (selector={sel}): {e}")
+
+    sleep_sec = int(os.environ.get("LOGIN_WAIT_SEC", "40"))
+    print(f"[진단] 로그인 완료/캡차 대기 {sleep_sec}초 시작")
+    time.sleep(sleep_sec)
+
+    try:
+        body_snippet = normalize_text(page.locator("body").inner_text(timeout=2000))[:180]
+    except Exception:
+        body_snippet = ""
+    print(f"[진단] 대기 후 URL: {page.url} | snippet={body_snippet}")
+
+    if is_kakao_login_page(page.url):
+        raise LoginIncompleteError(
+            "카카오 로그인 화면에서 벗어나지 못했습니다 (캡차/2차인증/비밀번호 확인 필요)."
+        )
+
+
+def run(
+    playwright: Playwright, event_code: str, user_id: str, user_pw: str | None
+) -> None:
     response_data = update_event_data(event_code)
     urls = response_data.get("urls") or []
     button_name = response_data.get("button_name", "")
@@ -248,6 +339,8 @@ def run(playwright: Playwright, event_code: str, user_id: str, user_pw: str | No
     browser = playwright.webkit.launch(headless=headless)
     file_path = f"{user_id}.json"
     file_path = file_path if os.path.exists(file_path) else None
+    print(f"[진단] 기존 storage_state 파일 사용 여부: {bool(file_path)} ({user_id}.json)")
+
     context = browser.new_context(
         **playwright.devices["iPhone 13"],
         ignore_https_errors=True,
@@ -259,15 +352,17 @@ def run(playwright: Playwright, event_code: str, user_id: str, user_pw: str | No
         page.goto(starts_with, wait_until="domcontentloaded", timeout=30000)
         if button_name:
             page.get_by_role("link", name=button_name).click(timeout=5000)
-        page.wait_for_load_state("networkidle", timeout=15000)
-        if not page.url.startswith("https://accounts.kakao.com/login/"):
+        try:
+            page.wait_for_load_state("networkidle", timeout=15000)
+        except PlaywrightTimeoutError:
+            print("[진단] networkidle 타임아웃, 현재 URL 기준으로 로그인 여부 확인")
+
+        if not is_kakao_login_page(page.url):
             print("기존 로그인 정보 이용")
         else:
-            page.fill("#loginId--1", user_id)
-            if user_pw is not None:
-                page.fill("#password--2", user_pw)
-            time.sleep(40)
+            diagnose_and_attempt_kakao_login(page, user_id, user_pw)
             context.storage_state(path=f"{user_id}.json")
+            print(f"[진단] storage_state 저장 완료: {user_id}.json")
     except Exception as e:
         print(f"초기 로그인 중 오류가 발생하여 URL 처리를 중단합니다: {e}")
         try:
@@ -281,6 +376,10 @@ def run(playwright: Playwright, event_code: str, user_id: str, user_pw: str | No
             print(f"[{i}/{len(unique_urls)}] {url} 처리 시작")
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                if is_kakao_login_page(page.url):
+                    print("세션이 만료되어 카카오 로그인 화면으로 이동했습니다. 실행을 중단합니다.")
+                    break
+
                 result_visible = wait_for_event_result(page, timeout=4)
                 completed, text = wait_for_completion(
                     page,
@@ -304,6 +403,9 @@ def run(playwright: Playwright, event_code: str, user_id: str, user_pw: str | No
 
                 if button_name:
                     page.get_by_role("link", name=button_name).click(timeout=2000)
+                    if is_kakao_login_page(page.url):
+                        print("버튼 클릭 후 카카오 로그인 화면으로 이동했습니다. 실행을 중단합니다.")
+                        break
                     completed, text = wait_for_completion(
                         page,
                         end_text,
