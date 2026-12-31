@@ -30,6 +30,7 @@ jobs:
           path: |
             confirmed_participation_*.json
             event_data.json
+            skipped_urls_*.json
           key: kbank-state-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
             kbank-state-${{ runner.os }}-
@@ -38,17 +39,27 @@ jobs:
         run: ls -R # 파일이 어디 있는지 로그로 확인
 
       - name: Run Task
-        timeout-minutes: 60
+        timeout-minutes: 50
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           EVENT_CODE: "20261222_01"
+          MAX_URLS_PER_RUN: "400"
+          HEADLESS: "false"
           # @ 문자가 포함된 환경변수 이름 설정
           USER_PW_k45734@gmail.com: ${{ secrets.USER_PW_K45734 }}
         run: |
-          # 1. 현재 어떤 위치에 있는지 출력 (디버깅용)
           pwd
-          # 2. 현재 폴더의 파일 목록 출력 (디버깅용)
           ls -al
-          # 3. 가상 디스플레이(xvfb)와 경로를 명시하여 실행
           xvfb-run -a python ./tasks.py --event_code "20261222_01" --user_id "k45734@gmail.com"
+
+      - name: Upload State Artifacts (Always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kbank-state-${{ github.run_number }}
+          path: |
+            confirmed_participation_*.json
+            event_data.json
+            skipped_urls_*.json
+          if-no-files-found: ignore
