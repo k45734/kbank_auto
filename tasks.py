@@ -1,11 +1,14 @@
 import argparse
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import time
 from urllib.parse import quote, urlparse
 
 import requests
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dotenv import load_dotenv
 from playwright.sync_api import (
     Playwright,
@@ -16,6 +19,10 @@ from playwright.sync_api import (
 from cookie_storage import save_storage_state
 
 load_dotenv(".env")
+
+SESSION_API_BASE_URL = os.environ.get("SESSION_API_BASE_URL", "").strip().rstrip("/")
+SESSION_API_PASSWORD = os.environ.get("SESSION_API_PASSWORD", "")
+STORAGE_STATE_KEY = os.environ.get("STORAGE_STATE_KEY", "").strip()
 
 
 def normalize_text(value):
@@ -141,6 +148,97 @@ def wait_for_completion(
         time.sleep(poll_interval)
 
     return False, last_text
+
+
+def _derive_aes_key(key_str: str) -> bytes:
+    try:
+        raw = base64.b64decode(key_str, validate=True)
+        if len(raw) == 32:
+            return raw
+    except Exception:
+        pass
+    return hashlib.sha256(key_str.encode("utf-8")).digest()
+
+
+def encrypt_storage_state_b64(state_path: str, key_str: str) -> str:
+    key = _derive_aes_key(key_str)
+    nonce = os.urandom(12)
+    with open(state_path, "rb") as f:
+        plaintext = f.read()
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, None)
+    return base64.b64encode(nonce + ciphertext).decode("ascii")
+
+
+def decrypt_storage_state_to_file(payload_b64: str, state_path: str, key_str: str) -> None:
+    key = _derive_aes_key(key_str)
+    raw = base64.b64decode("".join(payload_b64.split()), validate=True)
+    nonce, ciphertext = raw[:12], raw[12:]
+    plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
+    json.loads(plaintext.decode("utf-8"))
+    with open(state_path, "wb") as f:
+        f.write(plaintext)
+
+
+def session_api_url(user_id: str, suffix: str = "") -> str:
+    base = f"{SESSION_API_BASE_URL}/sub4/api/session/{quote(user_id, safe='')}"
+    return f"{base}/{suffix.lstrip('/')}" if suffix else base
+
+
+def fetch_remote_session_state(user_id: str, state_path: str) -> bool:
+    if not (SESSION_API_BASE_URL and SESSION_API_PASSWORD and STORAGE_STATE_KEY):
+        return False
+    try:
+        res = requests.post(
+            session_api_url(user_id, "fetch"),
+            json={"password": SESSION_API_PASSWORD},
+            timeout=20,
+        )
+        if res.status_code == 404:
+            print("[세션API] 저장된 세션이 없습니다 (최초 등록 대기).")
+            return False
+        res.raise_for_status()
+        data = res.json()
+        payload_b64 = data.get("payload_b64")
+        if not payload_b64:
+            return False
+        decrypt_storage_state_to_file(payload_b64, state_path, STORAGE_STATE_KEY)
+        print(f"[세션API] 세션 복원 완료 ({user_id}, updated_at={data.get('updated_at')})")
+        return True
+    except Exception as e:
+        print(f"[세션API] 세션 조회/복원 실패: {e}")
+        return False
+
+
+def upload_remote_session_state(user_id: str, state_path: str) -> bool:
+    if not (SESSION_API_BASE_URL and SESSION_API_PASSWORD and STORAGE_STATE_KEY):
+        return False
+    if not os.path.exists(state_path):
+        return False
+    try:
+        payload_b64 = encrypt_storage_state_b64(state_path, STORAGE_STATE_KEY)
+        res = requests.put(
+            session_api_url(user_id),
+            json={"password": SESSION_API_PASSWORD, "payload_b64": payload_b64},
+            timeout=20,
+        )
+        res.raise_for_status()
+        info = res.json()
+        print(f"[세션API] 세션 업로드 완료 ({user_id}, status={info.get('status')})")
+        return True
+    except Exception as e:
+        print(f"[세션API] 세션 업로드 실패: {e}")
+        return False
+
+
+def cleanup_local_state_file(state_path: str) -> None:
+    if os.environ.get("GITHUB_ACTIONS", "").lower() != "true":
+        return
+    if state_path and os.path.exists(state_path):
+        try:
+            os.remove(state_path)
+            print(f"[세션API] 임시 세션 파일 삭제 완료: {state_path}")
+        except OSError as e:
+            print(f"[세션API] 임시 세션 파일 삭제 실패: {e}")
 
 
 def send_telegram_photo(image_path: str, caption: str = "") -> None:
@@ -405,12 +503,16 @@ def run(
         print("처리 가능한 이벤트 URL이 없습니다.")
         return
 
+    state_path = f"{user_id}.json"
+    fetched_remote = fetch_remote_session_state(user_id, state_path)
+    file_path = state_path if os.path.exists(state_path) else None
+    print(
+        f"[진단] storage_state 파일 사용 여부: {bool(file_path)} "
+        f"({state_path}, remote_fetched={fetched_remote})"
+    )
+
     headless = os.environ.get("HEADLESS", "false").lower() in ("1", "true", "yes")
     browser = playwright.webkit.launch(headless=headless)
-    file_path = f"{user_id}.json"
-    file_path = file_path if os.path.exists(file_path) else None
-    print(f"[진단] 기존 storage_state 파일 사용 여부: {bool(file_path)} ({user_id}.json)")
-
     context = browser.new_context(
         **playwright.devices["iPhone 13"],
         ignore_https_errors=True,
@@ -418,30 +520,28 @@ def run(
     )
     page = context.new_page()
 
+    session_dirty = False
     try:
-        page.goto(starts_with, wait_until="domcontentloaded", timeout=30000)
-        if button_name:
-            page.get_by_role("link", name=button_name).click(timeout=5000)
         try:
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except PlaywrightTimeoutError:
-            print("[진단] networkidle 타임아웃, 현재 URL 기준으로 로그인 여부 확인")
+            page.goto(starts_with, wait_until="domcontentloaded", timeout=30000)
+            if button_name:
+                page.get_by_role("link", name=button_name).click(timeout=5000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except PlaywrightTimeoutError:
+                print("[진단] networkidle 타임아웃, 현재 URL 기준으로 로그인 여부 확인")
 
-        if not is_kakao_login_page(page.url):
-            print("기존 로그인 정보 이용")
-        else:
-            diagnose_and_attempt_kakao_login(page, user_id, user_pw)
-            context.storage_state(path=f"{user_id}.json")
-            print(f"[진단] storage_state 저장 완료: {user_id}.json")
-    except Exception as e:
-        print(f"초기 로그인 중 오류가 발생하여 URL 처리를 중단합니다: {e}")
-        try:
-            context.close()
-        finally:
-            browser.close()
-        return
+            if not is_kakao_login_page(page.url):
+                print("기존 로그인 정보 이용")
+            else:
+                diagnose_and_attempt_kakao_login(page, user_id, user_pw)
+                context.storage_state(path=state_path)
+                session_dirty = True
+                print(f"[진단] storage_state 저장 완료: {state_path}")
+        except Exception as e:
+            print(f"초기 로그인 중 오류가 발생하여 URL 처리를 중단합니다: {e}")
+            return
 
-    try:
         for i, url in enumerate(unique_urls, 1):
             print(f"[{i}/{len(unique_urls)}] {url} 처리 시작")
             try:
@@ -506,8 +606,13 @@ def run(
                 print(f"{i}번 URL 처리 중 오류 발생: {e}")
                 continue
     finally:
-        context.close()
-        browser.close()
+        try:
+            context.close()
+        finally:
+            browser.close()
+        if session_dirty:
+            upload_remote_session_state(user_id, state_path)
+        cleanup_local_state_file(state_path)[cite: 1]
 
 
 if __name__ == "__main__":
@@ -526,4 +631,4 @@ if __name__ == "__main__":
     )
 
     with sync_playwright() as playwright:
-        run(playwright, cli_event_code, cli_user_id, cli_user_pw)
+        run(playwright, cli_event_code, cli_user_id, cli_user_pw)[cite: 1]
